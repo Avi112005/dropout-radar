@@ -1,0 +1,27 @@
+{
+  "project": "your-gcp-project-id",
+  "dataset": "dropout_radar_ds",
+  "location": "US",
+  "features_table": "v_learner_features",
+  "entity_id": "learner_id",
+  "label": "dropped_out",
+  "exclude": ["cohort_id", "cohort_status", "weeks_completed"],
+  "categorical": [],
+  "train_filter": "cohort_status = 'COMPLETED'",
+  "score_filter": "cohort_status = 'ACTIVE'",
+  "eval_split_expr": "RIGHT(cohort_id, 6) >= '260601'",
+  "model_name": "kit_dropout_model",
+  "scores_table": "kit_risk_scores",
+  "ledger_table": "kit_risk_actions",
+  "bands": {"HIGH": 0.6, "MEDIUM": 0.35},
+  "segment_col": "plan_cd",
+  "policy_ref": "NA-POL-2026-07",
+  "cooldown_days": 7,
+  "actions": [
+    {"code": "MENTOR_CALL", "bands": ["HIGH", "MEDIUM"], "segments": ["1", "2", "3"]},
+    {"code": "DEADLINE_EXTENSION", "bands": ["HIGH", "MEDIUM"], "segments": ["1", "2", "3"]},
+    {"code": "PAYMENT_PLAN_REVIEW", "bands": null, "segments": ["2"]},
+    {"code": "PEER_BUDDY", "bands": null, "segments": null},
+    {"code": "RECORDING_DIGEST", "bands": null, "segments": null}
+  ]
+}

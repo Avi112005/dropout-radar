@@ -1,0 +1,372 @@
+# =============================================================================
+# MCP Toolbox for Databases (v1.19.0 multi-document config) — Dropout Radar
+# =============================================================================
+# Two BigQuery sources split by privilege:
+#   * nimbus-bq-readonly  writeMode: blocked  -> every analytics tool (SELECT only)
+#   * nimbus-bq-action    writeMode: allowed  -> ONE tool: log_rescue_action
+#
+# log_rescue_action enforces policy NA-POL-2026-07 inside BigQuery itself, so a
+# confused model cannot log an action the policy forbids. Rendered to
+# toolbox/tools.yaml by toolbox/render_tools_yaml.py ({{PROJECT_ID}} etc.).
+# =============================================================================
+
+kind: source
+name: nimbus-bq-readonly
+type: bigquery
+project: "{{PROJECT_ID}}"
+location: "{{BQ_LOCATION}}"
+writeMode: blocked
+---
+kind: source
+name: nimbus-bq-action
+type: bigquery
+project: "{{PROJECT_ID}}"
+location: "{{BQ_LOCATION}}"
+
+# -----------------------------------------------------------------------------
+# READ-ONLY ANALYTICS TOOLS
+# -----------------------------------------------------------------------------
+---
+kind: tool
+name: get_radar_kpis
+type: bigquery-sql
+source: nimbus-bq-readonly
+description: >
+  Headline Dropout Radar KPIs for ACTIVE cohorts: learners scored, HIGH / MEDIUM
+  risk counts, average dropout probability, scholarship learners at HIGH risk
+  still waiting for a mentor call (48h SLA, policy NA-POL-2026-07), and rescue
+  actions logged in the last 7 days.
+annotations:
+  readOnlyHint: true
+  idempotentHint: true
+statement: |
+  SELECT
+    COUNT(*) AS learners_scored,
+    COUNTIF(r.risk_band = 'HIGH') AS high_risk,
+    COUNTIF(r.risk_band = 'MEDIUM') AS medium_risk,
+    ROUND(AVG(r.dropout_probability), 3) AS avg_dropout_probability,
+    COUNTIF(r.risk_band = 'HIGH' AND r.plan_cd = '3' AND NOT EXISTS (
+      SELECT 1 FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.interventions` i
+      WHERE i.learner_id = r.learner_id AND i.action_cd = 'MENTOR_CALL'
+    )) AS scholarship_awaiting_mentor_call,
+    (SELECT COUNT(*) FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.interventions`
+     WHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)) AS actions_last_7d,
+    (SELECT COUNT(DISTINCT learner_id) FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.interventions`) AS learners_actioned
+  FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.learner_risk_scores` r
+---
+kind: tool
+name: cohort_risk_summary
+type: bigquery-sql
+source: nimbus-bq-readonly
+description: >
+  Per ACTIVE cohort: track, weeks completed, learners scored, HIGH and MEDIUM
+  counts and average dropout probability. Use for "which cohort needs help?".
+annotations:
+  readOnlyHint: true
+  idempotentHint: true
+statement: |
+  SELECT
+    r.cohort_id,
+    r.track,
+    c.weeks_completed,
+    c.mentor_id,
+    COUNT(*) AS learners_scored,
+    COUNTIF(r.risk_band = 'HIGH') AS high_risk,
+    COUNTIF(r.risk_band = 'MEDIUM') AS medium_risk,
+    ROUND(AVG(r.dropout_probability), 3) AS avg_dropout_probability
+  FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.learner_risk_scores` r
+  JOIN `{{PROJECT_ID}}.{{BQ_DATASET}}.cohorts` c USING (cohort_id)
+  GROUP BY r.cohort_id, r.track, c.weeks_completed, c.mentor_id
+  ORDER BY high_risk DESC, avg_dropout_probability DESC
+---
+kind: tool
+name: list_at_risk_learners
+type: bigquery-sql
+source: nimbus-bq-readonly
+description: >
+  Lists scored learners in ACTIVE cohorts, highest dropout probability first,
+  with plan label, top model drivers and whether any rescue action was already
+  logged. Filters: track ('AI_ENG','DATA_AN','WEB_DEV','CLOUD_OPS' or 'ALL'),
+  risk_band ('HIGH','MEDIUM','LOW' or 'ALL'), plan_cd ('1' Paid, '2' EMI,
+  '3' Scholarship, '4' Free audit, or 'ALL'), max_rows (1-50).
+annotations:
+  readOnlyHint: true
+  idempotentHint: true
+parameters:
+  - name: track
+    type: string
+    description: Track code or 'ALL'.
+    default: "ALL"
+  - name: risk_band
+    type: string
+    description: HIGH, MEDIUM, LOW or ALL.
+    default: "ALL"
+  - name: plan_cd
+    type: string
+    description: "'1' Paid upfront, '2' EMI, '3' Scholarship, '4' Free audit, or 'ALL'."
+    default: "ALL"
+  - name: max_rows
+    type: integer
+    description: Maximum rows to return (1-50).
+    default: 15
+statement: |
+  SELECT
+    r.learner_id,
+    r.cohort_id,
+    r.track,
+    CASE r.plan_cd WHEN '1' THEN 'Paid upfront' WHEN '2' THEN 'EMI' WHEN '3' THEN 'Scholarship' WHEN '4' THEN 'Free audit' END AS plan,
+    r.dropout_probability,
+    r.risk_band,
+    (SELECT STRING_AGG(d.feature, ', ') FROM UNNEST(r.top_drivers) d) AS top_drivers,
+    EXISTS (SELECT 1 FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.interventions` i WHERE i.learner_id = r.learner_id) AS already_actioned
+  FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.learner_risk_scores` r
+  WHERE (@track = 'ALL' OR r.track = @track)
+    AND (@risk_band = 'ALL' OR r.risk_band = @risk_band)
+    AND (@plan_cd = 'ALL' OR r.plan_cd = @plan_cd)
+  ORDER BY r.dropout_probability DESC, r.learner_id
+  LIMIT @max_rows
+---
+kind: tool
+name: explain_learner_risk
+type: bigquery-sql
+source: nimbus-bq-readonly
+description: >
+  Explains ONE learner's dropout risk: probability, band, top Shapley drivers
+  with attributions, the learner's own week 1-3 activity, and the averages of
+  the LOW-risk learners in the same cohort for comparison. Input: learner_id
+  such as 'LRN-010321'.
+annotations:
+  readOnlyHint: true
+  idempotentHint: true
+parameters:
+  - name: learner_id
+    type: string
+    description: Exact learner_id, for example 'LRN-010321'.
+statement: |
+  WITH me AS (
+    SELECT * FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.v_learner_features` WHERE learner_id = @learner_id
+  ),
+  peers AS (
+    SELECT
+      ROUND(AVG(f.engaged_sessions_w1_3), 1) AS peer_engaged_sessions,
+      ROUND(AVG(f.submissions_w1_3), 1) AS peer_submissions,
+      ROUND(AVG(f.avg_score_w1_3), 1) AS peer_avg_score
+    FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.v_learner_features` f
+    JOIN `{{PROJECT_ID}}.{{BQ_DATASET}}.learner_risk_scores` r USING (learner_id)
+    WHERE f.cohort_id = (SELECT cohort_id FROM me) AND r.risk_band = 'LOW'
+  )
+  SELECT
+    me.learner_id,
+    me.cohort_id,
+    me.track,
+    CASE me.plan_cd WHEN '1' THEN 'Paid upfront' WHEN '2' THEN 'EMI' WHEN '3' THEN 'Scholarship' WHEN '4' THEN 'Free audit' END AS plan,
+    me.employment_stat,
+    r.dropout_probability,
+    r.risk_band,
+    TO_JSON_STRING(r.top_drivers) AS top_drivers_json,
+    me.engaged_sessions_w1_3,
+    me.live_sessions_w1_3,
+    me.recording_views_w1_3,
+    me.missed_sessions_w1_3,
+    me.engagement_trend,
+    me.submissions_w1_3,
+    ROUND(me.avg_score_w1_3, 1) AS avg_score_w1_3,
+    me.late_submissions_w1_3,
+    me.tickets_w1_3,
+    me.payment_tickets_w1_3,
+    me.difficulty_tickets_w1_3,
+    me.refund_requests_w1_3,
+    peers.peer_engaged_sessions,
+    peers.peer_submissions,
+    peers.peer_avg_score
+  FROM me
+  LEFT JOIN `{{PROJECT_ID}}.{{BQ_DATASET}}.learner_risk_scores` r USING (learner_id)
+  CROSS JOIN peers
+---
+kind: tool
+name: list_interventions
+type: bigquery-sql
+source: nimbus-bq-readonly
+description: >
+  Most recent rescue actions from the append-only interventions ledger.
+  learner_id filters to one learner, or pass 'ALL'.
+annotations:
+  readOnlyHint: true
+  idempotentHint: true
+parameters:
+  - name: learner_id
+    type: string
+    description: Exact learner_id or 'ALL'.
+    default: "ALL"
+statement: |
+  SELECT intervention_id, learner_id, action_cd, reason, policy_ref, actor_id, created_at
+  FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.interventions`
+  WHERE @learner_id = 'ALL' OR learner_id = @learner_id
+  ORDER BY created_at DESC
+  LIMIT 25
+---
+kind: tool
+name: get_signup_forecast
+type: bigquery-sql
+source: nimbus-bq-readonly
+description: >
+  ARIMA_PLUS 12-week signup forecast (with 90% interval) next to the seats and
+  current enrollment of UPCOMING cohorts. track: 'AI_ENG','DATA_AN','WEB_DEV',
+  'CLOUD_OPS' or 'ALL'.
+annotations:
+  readOnlyHint: true
+  idempotentHint: true
+parameters:
+  - name: track
+    type: string
+    description: Track code or 'ALL'.
+    default: "ALL"
+statement: |
+  SELECT
+    f.track,
+    ROUND(SUM(f.forecast_signups)) AS forecast_signups_next_12w,
+    ROUND(SUM(f.lower_90)) AS lower_90,
+    ROUND(SUM(f.upper_90)) AS upper_90,
+    ANY_VALUE(u.upcoming_cohorts) AS upcoming_cohorts,
+    ANY_VALUE(u.upcoming_seats) AS upcoming_seats,
+    ANY_VALUE(u.enrolled_so_far) AS enrolled_so_far
+  FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.signup_forecast` f
+  LEFT JOIN (
+    SELECT track, COUNT(*) AS upcoming_cohorts, SUM(seats) AS upcoming_seats, SUM(enrolled) AS enrolled_so_far
+    FROM (
+      SELECT c.cohort_id, c.track, c.seats, COUNT(l.learner_id) AS enrolled
+      FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.cohorts` c
+      LEFT JOIN `{{PROJECT_ID}}.{{BQ_DATASET}}.learners` l USING (cohort_id)
+      WHERE c.status = 'UPCOMING'
+      GROUP BY c.cohort_id, c.track, c.seats
+    )
+    GROUP BY track
+  ) u USING (track)
+  WHERE @track = 'ALL' OR f.track = @track
+  GROUP BY f.track
+  ORDER BY f.track
+---
+kind: tool
+name: get_model_health
+type: bigquery-sql
+source: nimbus-bq-readonly
+description: >
+  Quality of the BigQuery ML dropout_model on held-out recent cohorts
+  (precision, recall, F1, ROC AUC) and its top global drivers.
+annotations:
+  readOnlyHint: true
+  idempotentHint: true
+statement: |
+  SELECT
+    ROUND(e.precision, 3) AS precision,
+    ROUND(e.recall, 3) AS recall,
+    ROUND(e.f1_score, 3) AS f1,
+    ROUND(e.roc_auc, 3) AS roc_auc,
+    (SELECT STRING_AGG(CONCAT(feature, ' (', CAST(ROUND(attribution, 3) AS STRING), ')'), ', ' ORDER BY attribution DESC LIMIT 6)
+     FROM ML.GLOBAL_EXPLAIN(MODEL `{{PROJECT_ID}}.{{BQ_DATASET}}.dropout_model`)) AS top_global_drivers,
+    'Held-out cohorts starting on or after 2026-06-01 (time-based split)' AS evaluated_on
+  FROM ML.EVALUATE(MODEL `{{PROJECT_ID}}.{{BQ_DATASET}}.dropout_model`) e
+---
+kind: tool
+name: run_readonly_sql
+type: bigquery-execute-sql
+source: nimbus-bq-readonly
+description: >
+  Runs ONE ad-hoc GoogleSQL SELECT against dropout_radar_ds (writes are blocked
+  at the source). Use fully-qualified names `{{PROJECT_ID}}.{{BQ_DATASET}}.<table>`.
+  Read the context set (lookup_context) BEFORE writing SQL: coded columns
+  (plan_cd, attended_flg, late_flg, acq_src_id) have non-obvious meanings.
+annotations:
+  readOnlyHint: true
+
+# -----------------------------------------------------------------------------
+# GATED ACTION TOOL — THE ONLY WRITE-CAPABLE TOOL IN THE SYSTEM
+# -----------------------------------------------------------------------------
+---
+kind: tool
+name: log_rescue_action
+type: bigquery-sql
+source: nimbus-bq-action
+description: >
+  Logs ONE rescue action for ONE learner in the interventions ledger, enforcing
+  Learner Rescue Playbook NA-POL-2026-07 inside BigQuery. Returns status
+  LOGGED or REJECTED with the reason. ONLY call after the user explicitly
+  confirmed this exact learner_id and action_cd. action_cd must be one of
+  MENTOR_CALL, DEADLINE_EXTENSION, PAYMENT_PLAN_REVIEW, PEER_BUDDY,
+  RECORDING_DIGEST.
+annotations:
+  readOnlyHint: false
+  destructiveHint: false
+  idempotentHint: false
+parameters:
+  - name: learner_id
+    type: string
+    description: Exact learner_id confirmed by the user.
+  - name: action_cd
+    type: string
+    description: MENTOR_CALL, DEADLINE_EXTENSION, PAYMENT_PLAN_REVIEW, PEER_BUDDY or RECORDING_DIGEST.
+  - name: reason
+    type: string
+    description: One short sentence explaining why (cite the risk drivers).
+  - name: actor_id
+    type: string
+    description: Who is logging it, for example 'adk-dropout-radar'.
+statement: |
+  DECLARE plan STRING DEFAULT (SELECT plan_cd FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.learner_risk_scores` WHERE learner_id = @learner_id);
+  DECLARE band STRING DEFAULT (SELECT risk_band FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.learner_risk_scores` WHERE learner_id = @learner_id);
+  DECLARE recent INT64 DEFAULT (
+    SELECT COUNT(*) FROM `{{PROJECT_ID}}.{{BQ_DATASET}}.interventions`
+    WHERE learner_id = @learner_id AND action_cd = @action_cd
+      AND created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY));
+  DECLARE verdict STRING DEFAULT (
+    CASE
+      WHEN plan IS NULL THEN 'REJECTED: learner is not in an ACTIVE scored cohort'
+      WHEN @action_cd NOT IN ('MENTOR_CALL','DEADLINE_EXTENSION','PAYMENT_PLAN_REVIEW','PEER_BUDDY','RECORDING_DIGEST')
+        THEN 'REJECTED: unknown action_cd'
+      WHEN @action_cd IN ('MENTOR_CALL','DEADLINE_EXTENSION') AND plan = '4'
+        THEN 'REJECTED: free-audit learners do not receive human-time actions (NA-POL-2026-07 rule 1)'
+      WHEN @action_cd IN ('MENTOR_CALL','DEADLINE_EXTENSION') AND band = 'LOW'
+        THEN 'REJECTED: MENTOR_CALL and DEADLINE_EXTENSION need HIGH or MEDIUM risk'
+      WHEN @action_cd = 'PAYMENT_PLAN_REVIEW' AND plan != '2'
+        THEN 'REJECTED: PAYMENT_PLAN_REVIEW is only for EMI learners (plan_cd 2)'
+      WHEN recent > 0 THEN 'REJECTED: same action already logged for this learner in the last 7 days (rule 2)'
+      ELSE 'LOGGED'
+    END);
+  IF verdict = 'LOGGED' THEN
+    INSERT INTO `{{PROJECT_ID}}.{{BQ_DATASET}}.interventions`
+      (intervention_id, learner_id, action_cd, reason, policy_ref, actor_id, created_at)
+    VALUES (GENERATE_UUID(), @learner_id, @action_cd, @reason, 'NA-POL-2026-07', @actor_id, CURRENT_TIMESTAMP());
+  END IF;
+  SELECT @learner_id AS learner_id, @action_cd AS action_cd, verdict AS status, band AS risk_band,
+         CASE plan WHEN '1' THEN 'Paid upfront' WHEN '2' THEN 'EMI' WHEN '3' THEN 'Scholarship' WHEN '4' THEN 'Free audit' END AS plan;
+
+# -----------------------------------------------------------------------------
+# LEAST-PRIVILEGE TOOLSETS (one per ADK specialist agent)
+# -----------------------------------------------------------------------------
+---
+kind: toolset
+name: risk_analyst_toolset
+tools:
+  - get_radar_kpis
+  - cohort_risk_summary
+  - list_at_risk_learners
+  - explain_learner_risk
+  - get_signup_forecast
+  - get_model_health
+---
+kind: toolset
+name: data_explorer_toolset
+tools:
+  - run_readonly_sql
+---
+kind: toolset
+name: rescue_readonly_toolset
+tools:
+  - list_at_risk_learners
+  - explain_learner_risk
+  - list_interventions
+---
+kind: toolset
+name: rescue_action_toolset
+tools:
+  - log_rescue_action

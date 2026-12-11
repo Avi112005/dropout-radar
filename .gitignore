@@ -1,0 +1,24 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+
+# Generated artifacts
+data/generated/
+toolbox/tools.yaml
+toolbox/toolbox
+toolbox/toolbox.exe
+docs/evidence/*.raw.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

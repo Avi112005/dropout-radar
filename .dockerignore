@@ -1,0 +1,12 @@
+.venv
+.env
+.env.*
+.git
+data/generated
+toolbox/toolbox
+toolbox/toolbox.exe
+toolbox/tools.yaml
+docs
+tests
+__pycache__
+*.pyc
